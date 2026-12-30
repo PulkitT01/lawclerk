@@ -225,3 +225,6 @@ data/
 
 # Exploration notebooks (temporary)
 notebooks/
+
+# macOS
+.DS_Store
