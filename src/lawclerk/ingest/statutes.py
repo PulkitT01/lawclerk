@@ -17,7 +17,7 @@ from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import date, timedelta
 from pathlib import Path, PurePosixPath
-from typing import Final, Literal
+from typing import Final, Literal, Protocol
 
 import httpx
 from pydantic import BaseModel
@@ -511,7 +511,15 @@ def archive_snapshots(
             yield snapshot.commit, snapshot.scraped, read_folder(Path(tmp), law)
 
 
-def write_jsonl(items: Sequence[Chunk | SectionVersion], path: Path) -> None:
+class JsonItem(Protocol):
+    """Anything with an id that can be written as JSON, like the chunks of a law or a ruling."""
+
+    id: str
+
+    def model_dump_json(self) -> str: ...
+
+
+def write_jsonl(items: Sequence[JsonItem], path: Path) -> None:
     """Write items to path, one JSON object per line. Refuse to write two with the same id."""
     duplicates = [id_ for id_, count in Counter(item.id for item in items).items() if count > 1]
     if duplicates:

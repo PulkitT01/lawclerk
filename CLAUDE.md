@@ -12,7 +12,7 @@ prompts or data are reused.
 
 ## Commands
 
-- Install: `uv sync` (add `--extra ocr` for formula OCR)
+- Install: `uv sync` (add `--extra ocr` for formula OCR, `--extra pdf` to read the ruling PDFs)
 - Format: `uv run ruff format .`
 - Lint: `uv run ruff check .`
 - Type check: `uv run mypy src tests`
