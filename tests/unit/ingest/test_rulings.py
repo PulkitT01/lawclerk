@@ -1,4 +1,6 @@
+import json
 from collections.abc import Callable
+from datetime import date
 from pathlib import Path
 
 import httpx
@@ -6,7 +8,8 @@ import pytest
 from bnetza_bk6_scraper.discovery import ABGESCHLOSSENE_URL, LAUFENDE_URL
 from bnetza_bk6_scraper.models import Document, Proceeding, ProceedingPage
 
-from lawclerk.ingest import rulings
+from lawclerk.ingest import pages, rulings
+from lawclerk.ingest.pages import Page
 
 CASES = "/DE/Beschlusskammern/1_GZ/BK6-GZ"
 PAGE = f"{CASES}/2024/BK6-24-187/BK6-24-187_beschluss.html"
@@ -176,6 +179,44 @@ def test_recover_never_overwrites_a_name_that_is_taken(tmp_path: Path) -> None:
     ]
 
 
+def test_recover_saves_files_whose_names_differ_only_in_case_separately(tmp_path: Path) -> None:
+    # On macOS the scraper saves the second one over the first
+    case = make_case(tmp_path, documents=("Dok.pdf", "anlage.pdf", "dok.pdf"))
+    site: Site = {"/Dok.pdf": b"%PDF accessible", "/dok.pdf": b"%PDF normal"}
+    assert rulings.recover(client_for(site), tmp_path, case) == []
+    case_dir = tmp_path / "2024" / "BK6-24-187"
+    assert {path.name: path.read_bytes() for path in case_dir.glob("*.pdf")} == {
+        "Dok.pdf": b"%PDF accessible",
+        "anlage.pdf": b"%PDF scraped",
+        "dok_2.pdf": b"%PDF normal",
+    }
+    assert [(d.source_url, d.filename) for d in stored(tmp_path).documents] == [
+        ("https://x/Dok.pdf", "Dok.pdf"),
+        ("https://x/anlage.pdf", "anlage.pdf"),
+        ("https://x/dok.pdf", "dok_2.pdf"),
+    ]
+
+
+def test_recover_leaves_a_file_listed_twice_alone(tmp_path: Path) -> None:
+    case = make_case(tmp_path, documents=("a.pdf", "a.pdf"))
+    requests: list[str] = []
+    assert rulings.recover(client_for({}, requests), tmp_path, case) == []
+    assert requests == []
+    assert [d.filename for d in stored(tmp_path).documents] == ["a.pdf", "a.pdf"]
+
+
+@pytest.mark.parametrize("answer", [None, "<html>a page, not a file</html>"])
+def test_recover_reports_an_overwritten_file_it_cannot_get(
+    tmp_path: Path, answer: str | None
+) -> None:
+    case = make_case(tmp_path, documents=("Dok.pdf", "dok.pdf"))
+    site: Site = {"/dok.pdf": b"%PDF normal"}
+    if answer is not None:
+        site["/Dok.pdf"] = answer
+    (problem,) = rulings.recover(client_for(site), tmp_path, case)
+    assert "BK6-24-187" in problem and "https://x/Dok.pdf" in problem
+
+
 def test_recover_saves_a_file_linked_from_two_pages_once(tmp_path: Path) -> None:
     other = f"{CASES}/2024/BK6-24-187/BK6-24-187_verfahren.html"
     case = make_case(tmp_path, PAGE, other)
@@ -292,3 +333,155 @@ def test_ingest_never_accepts_an_empty_case_list(
     with pytest.raises(ValueError, match="No cases found"):
         rulings.ingest(client_for(empty), tmp_path / "raw" / "bk6")
     assert not (tmp_path / "raw" / "bk6").exists()
+
+
+# --- chunks ---
+
+
+@pytest.fixture
+def pdf_pages(monkeypatch: pytest.MonkeyPatch) -> dict[str, list[Page]]:
+    """What the fake PDF reader returns per file name; other files can't be read."""
+    known: dict[str, list[Page]] = {}
+
+    def cached_pages(path: Path, cache_dir: Path) -> list[Page]:
+        if path.name not in known:
+            raise ValueError("damaged")
+        return known[path.name]
+
+    monkeypatch.setattr(pages, "cached_pages", cached_pages)
+    return known
+
+
+def page(number: int, text: str = "Der Antrag wird abgelehnt.") -> Page:
+    return Page(number=number, text=text, tool="docling", large_image=False)
+
+
+def test_case_chunks_has_one_chunk_per_page_with_its_source(
+    tmp_path: Path, pdf_pages: dict[str, list[Page]]
+) -> None:
+    case = make_case(tmp_path, PAGE, documents=("beschluss.pdf",))
+    case.title, case.stand, case.status = "Netzanschluss", date(2024, 10, 29), "abgeschlossen"
+    pdf_pages["beschluss.pdf"] = [
+        page(1),
+        Page(number=2, text="Tenor", tool="mineru", large_image=False, crossed_out=True),
+    ]
+    first, second = rulings.case_chunks(tmp_path, case, tmp_path / "pages")
+    assert first.text == "Der Antrag wird abgelehnt."
+    assert second == rulings.RulingChunk(
+        id="BK6-24-187/beschluss.pdf#p2",
+        case="BK6-24-187",
+        title="Netzanschluss",
+        stand=date(2024, 10, 29),
+        status="abgeschlossen",
+        document="beschluss.pdf",
+        doc_type="x",
+        filename="beschluss.pdf",
+        page=2,
+        text="Tenor",
+        source_url="https://x/beschluss.pdf",
+        tool="mineru",
+        large_image=False,
+        crossed_out=True,
+    )
+
+
+def test_case_chunks_uses_a_file_listed_twice_once(
+    tmp_path: Path, pdf_pages: dict[str, list[Page]]
+) -> None:
+    case = make_case(tmp_path, PAGE, documents=("a.pdf", "a.pdf"))
+    pdf_pages["a.pdf"] = [page(1)]
+    assert len(rulings.case_chunks(tmp_path, case, tmp_path / "pages")) == 1
+
+
+def test_case_chunks_skips_empty_pages_and_excel_files(
+    tmp_path: Path, pdf_pages: dict[str, list[Page]]
+) -> None:
+    case = make_case(tmp_path, PAGE, documents=("a.PDF", "table.xlsx"))
+    pdf_pages["a.PDF"] = [page(1, text=""), page(2)]
+    (chunk,) = rulings.case_chunks(tmp_path, case, tmp_path / "pages")
+    assert chunk.page == 2
+
+
+def add_case(folder: Path, number: str, document: str) -> None:
+    """Store another case, with one document."""
+    case = Proceeding(
+        aktenzeichen=number,
+        year=2023,
+        title=number,
+        documents=[Document(title="x", doc_type="x", source_url="https://x/", filename=document)],
+    )
+    case_dir = folder / "2023" / number
+    case_dir.mkdir(parents=True)
+    (case_dir / document).write_bytes(b"%PDF")
+    (case_dir / "metadata.json").write_text(case.model_dump_json())
+
+
+def test_process_writes_one_file_per_case_and_removes_old_ones(
+    tmp_path: Path,
+    pdf_pages: dict[str, list[Page]],
+    capsys: pytest.CaptureFixture[str],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    raw, processed = tmp_path / "raw", tmp_path / "processed"
+    make_case(raw, PAGE, documents=("a.pdf",))
+    add_case(raw, "BK6-23-001", "b.pdf")
+    pdf_pages["a.pdf"] = [page(1), page(2)]
+    unread = Page(number=2, text="", tool="mineru", large_image=False)
+    pdf_pages["b.pdf"] = [page(1, text=""), unread]
+    for old in ("2019/BK6-19-001.jsonl", "pages/abc.json"):
+        (processed / old).parent.mkdir(parents=True)
+        (processed / old).touch()
+    with caplog.at_level("INFO"):
+        rulings.process(raw, processed)
+    assert sorted(str(path.relative_to(processed)) for path in processed.rglob("*.json*")) == [
+        "2023/BK6-23-001.jsonl",
+        "2024/BK6-24-187.jsonl",
+        "pages/abc.json",
+    ]
+    lines = (processed / "2024" / "BK6-24-187.jsonl").read_text().splitlines()
+    assert [json.loads(line)["id"] for line in lines] == [
+        "BK6-24-187/a.pdf#p1",
+        "BK6-24-187/a.pdf#p2",
+    ]
+    assert "4 pages (3 docling, 1 mineru), 2 empty, 2 cases" in capsys.readouterr().out
+    assert "BK6-23-001: b.pdf: no text on pages 1, 2 (mineru)" in caplog.text
+
+
+def test_process_reports_a_broken_pdf_and_still_writes_the_other_cases(
+    tmp_path: Path,
+    pdf_pages: dict[str, list[Page]],
+    capsys: pytest.CaptureFixture[str],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    raw, processed = tmp_path / "raw", tmp_path / "processed"
+    add_case(raw, "BK6-23-001", "broken.pdf")
+    make_case(raw, PAGE, documents=("a.pdf",))
+    pdf_pages["a.pdf"] = [page(1)]
+    old = processed / "2023" / "BK6-23-001.jsonl"
+    old.parent.mkdir(parents=True)
+    old.write_text("old")
+    with pytest.raises(SystemExit) as exit_info:
+        rulings.process(raw, processed)
+    assert exit_info.value.code == 1
+    assert old.read_text() == "old"
+    assert (processed / "2024" / "BK6-24-187.jsonl").exists()
+    assert "broken.pdf: damaged" in caplog.text
+    assert "1 cases" in capsys.readouterr().out
+
+
+def test_main_stops_before_the_download_without_the_pdf_tools(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("importlib.util.find_spec", lambda name: None)
+    monkeypatch.setattr(rulings, "ingest", lambda client, output: pytest.fail("downloaded"))
+    with pytest.raises(SystemExit, match="uv sync --extra pdf"):
+        rulings.main()
+
+
+def test_main_processes_what_it_downloaded(monkeypatch: pytest.MonkeyPatch) -> None:
+    steps: list[Path] = []
+    monkeypatch.setattr("importlib.util.find_spec", lambda name: name)
+    monkeypatch.setattr(rulings, "ingest", lambda client, output: steps.append(output))
+    monkeypatch.setattr(rulings, "process", lambda raw, processed: steps.extend([raw, processed]))
+    rulings.main()
+    assert steps == [rulings.OUTPUT_DIR, rulings.OUTPUT_DIR, rulings.PROCESSED_DIR]

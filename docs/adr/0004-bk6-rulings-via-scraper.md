@@ -18,6 +18,9 @@ Status: accepted (30-12-2026), after the first real run passed.
   - if a file comes back, save it and remove the broken web page;
   - if a page comes back, download its `.html` links that have the site's `Publication` class.
 - Recovered files go in the case folder and into `documents` in `metadata.json`, with their source URL. A name that is already taken is never overwritten.
+- Added on 31-12-2026: files of a case that overwrote each other are downloaded again, each under its own name.
+  - It happens when two links have the same file name, or names that only differ in upper and lower case, which macOS treats as the same.
+  - The first keeps its name, the next gets `_2`. The names are the same on macOS and Linux.
 - Output is `data/raw/bk6/`. The November download in `data/raw/rulings/` stays as it is.
 - Each run downloads into a fresh folder and replaces the old one only if it is complete:
   - every case on the lists is there;
